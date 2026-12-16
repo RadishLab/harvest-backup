@@ -22,11 +22,15 @@ interface RunResourceOpts {
 }
 
 async function getLastSync(resource: string): Promise<string | undefined> {
-  const row = await qOne<{ last_synced_at: string | null }>(
+  // pg hands TIMESTAMPTZ back as a JS Date. Harvest only accepts ISO 8601 for
+  // `updated_since`, and a Date stringified into the query becomes
+  // "Wed Nov 18 2026 02:00:07 GMT+0000 (…)", which it rejects with a 400.
+  const row = await qOne<{ last_synced_at: Date | string | null }>(
     "SELECT last_synced_at FROM sync_state WHERE resource = @resource",
     { resource },
   );
-  return row?.last_synced_at ?? undefined;
+  if (!row?.last_synced_at) return undefined;
+  return new Date(row.last_synced_at).toISOString();
 }
 
 async function setLastSync(
@@ -35,14 +39,17 @@ async function setLastSync(
   total: number,
   error?: string,
   notes?: string,
+  syncedAt: Date = new Date(),
 ) {
-  const now = new Date().toISOString();
+  // A failed run must not move the cursor: the next sync has to ask Harvest
+  // for the same window again, or the changes in it are never fetched.
+  const now = error ? null : syncedAt.toISOString();
   await q(
     `
     INSERT INTO sync_state (resource, last_synced_at, last_full_sync_at, total_records, last_error, notes)
     VALUES (@resource, @now, @full, @total, @err, @notes)
     ON CONFLICT(resource) DO UPDATE SET
-      last_synced_at = EXCLUDED.last_synced_at,
+      last_synced_at = COALESCE(EXCLUDED.last_synced_at, sync_state.last_synced_at),
       last_full_sync_at = COALESCE(EXCLUDED.last_full_sync_at, sync_state.last_full_sync_at),
       total_records = EXCLUDED.total_records,
       last_error = EXCLUDED.last_error,
@@ -70,6 +77,10 @@ export async function runResource(opts: RunResourceOpts): Promise<{
   if (def.name === "invoice_messages") return runInvoiceChildren(opts, "invoice_messages");
   if (def.name === "estimate_messages") return runEstimateChildren(opts);
   if (def.name === "company") return runSingleton(opts);
+
+  // The cursor is the time the run started, not the time it finished, so a
+  // record changed in Harvest while we were paginating is picked up next time.
+  const runStartedAt = new Date();
 
   const query: Record<string, string | number> = {};
   if (def.supportsUpdatedSince) {
@@ -118,7 +129,14 @@ export async function runResource(opts: RunResourceOpts): Promise<{
       if (maxPages !== undefined && pageCount >= maxPages) break;
     }
 
-    await setLastSync(def.name, mode === "full" && !limit && !maxPages, itemsWritten);
+    await setLastSync(
+      def.name,
+      mode === "full" && !limit && !maxPages,
+      itemsWritten,
+      undefined,
+      undefined,
+      runStartedAt,
+    );
   } catch (err) {
     await setLastSync(def.name, false, itemsWritten, (err as Error).message);
     throw err;
@@ -198,6 +216,11 @@ async function runUserTeammates(opts: RunResourceOpts) {
   return { itemsSeen: seen, itemsWritten: written };
 }
 
+/** A parent deleted in Harvest since it was archived answers 404 for its children. */
+function isNotFound(err: unknown): boolean {
+  return /\b404\b/.test((err as Error).message ?? "");
+}
+
 async function runInvoiceChildren(
   opts: RunResourceOpts,
   childTable: "invoice_payments" | "invoice_messages",
@@ -207,21 +230,30 @@ async function runInvoiceChildren(
   const invoices = await q<{ id: number }>("SELECT id FROM invoices");
   let seen = 0;
   let written = 0;
+  let missingParents = 0;
   let i = 0;
   for (const inv of invoices) {
     i++;
     const path = `/invoices/${inv.id}/${childTable === "invoice_payments" ? "payments" : "messages"}`;
-    for await (const { page } of paginate<Record<string, unknown>>(path)) {
-      const items = (page as unknown as Record<string, unknown>)[envelopeKey] as Record<
-        string,
-        unknown
-      >[];
-      if (!Array.isArray(items)) continue;
-      const rows = items.map((it) => ({ ...it, invoice_id: inv.id }));
-      const def = RESOURCES_BY_NAME.get(childTable)!;
-      const w = await upsertBatch({ ...def, table: childTable }, rows);
-      seen += rows.length;
-      written += w;
+    try {
+      for await (const { page } of paginate<Record<string, unknown>>(path)) {
+        const items = (page as unknown as Record<string, unknown>)[envelopeKey] as Record<
+          string,
+          unknown
+        >[];
+        if (!Array.isArray(items)) continue;
+        const rows = items.map((it) => ({ ...it, invoice_id: inv.id }));
+        const def = RESOURCES_BY_NAME.get(childTable)!;
+        const w = await upsertBatch({ ...def, table: childTable }, rows);
+        seen += rows.length;
+        written += w;
+      }
+    } catch (err) {
+      // Keep the archived copy and carry on: one deleted invoice must not
+      // stop the children of every invoice after it from being fetched.
+      if (!isNotFound(err)) throw err;
+      missingParents++;
+      logger.warn({ resource: childTable, invoice: inv.id }, "invoice gone from Harvest, skipping");
     }
     onProgress?.({
       page: i,
@@ -231,7 +263,13 @@ async function runInvoiceChildren(
       totalEntries: invoices.length,
     });
   }
-  await setLastSync(childTable, true, written);
+  await setLastSync(
+    childTable,
+    true,
+    written,
+    undefined,
+    missingParents > 0 ? `Skipped ${missingParents} invoice(s) deleted in Harvest` : undefined,
+  );
   return { itemsSeen: seen, itemsWritten: written };
 }
 
@@ -240,22 +278,29 @@ async function runEstimateChildren(opts: RunResourceOpts) {
   const estimates = await q<{ id: number }>("SELECT id FROM estimates");
   let seen = 0;
   let written = 0;
+  let missingParents = 0;
   let i = 0;
   for (const est of estimates) {
     i++;
-    for await (const { page } of paginate<Record<string, unknown>>(
-      `/estimates/${est.id}/messages`,
-    )) {
-      const items = (page as unknown as Record<string, unknown>).estimate_messages as Record<
-        string,
-        unknown
-      >[];
-      if (!Array.isArray(items)) continue;
-      const rows = items.map((it) => ({ ...it, estimate_id: est.id }));
-      const def = RESOURCES_BY_NAME.get("estimate_messages")!;
-      const w = await upsertBatch({ ...def, table: "estimate_messages" }, rows);
-      seen += rows.length;
-      written += w;
+    try {
+      for await (const { page } of paginate<Record<string, unknown>>(
+        `/estimates/${est.id}/messages`,
+      )) {
+        const items = (page as unknown as Record<string, unknown>).estimate_messages as Record<
+          string,
+          unknown
+        >[];
+        if (!Array.isArray(items)) continue;
+        const rows = items.map((it) => ({ ...it, estimate_id: est.id }));
+        const def = RESOURCES_BY_NAME.get("estimate_messages")!;
+        const w = await upsertBatch({ ...def, table: "estimate_messages" }, rows);
+        seen += rows.length;
+        written += w;
+      }
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+      missingParents++;
+      logger.warn({ resource: "estimate_messages", estimate: est.id }, "estimate gone from Harvest, skipping");
     }
     onProgress?.({
       page: i,
@@ -265,7 +310,13 @@ async function runEstimateChildren(opts: RunResourceOpts) {
       totalEntries: estimates.length,
     });
   }
-  await setLastSync("estimate_messages", true, written);
+  await setLastSync(
+    "estimate_messages",
+    true,
+    written,
+    undefined,
+    missingParents > 0 ? `Skipped ${missingParents} estimate(s) deleted in Harvest` : undefined,
+  );
   return { itemsSeen: seen, itemsWritten: written };
 }
 
